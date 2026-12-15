@@ -7,7 +7,8 @@ desktop instead of inside a code editor.
 It is **not a window you have to manage**: the pet runs on a transparent,
 frameless, click-through overlay that sits on every Space. There is no title
 bar, no background rectangle, and no dock icon — only the bug itself and a menu
-bar tray icon.
+bar tray icon. Each display gets its own overlay and its own independent bug
+session, so on a multi-monitor setup every screen has its own pet.
 
 Nothing on your desktop is ever touched. The bug nibbles empty space; no files,
 icons, clipboard, or other apps are modified.
@@ -63,7 +64,9 @@ if you copy it to another Mac, open it once via **right-click → Open**.
 
 ### Settings
 
-- **虫のかず / bugs** — how many creatures wander the desktop (1–50).
+- **虫のかず / bugs** — how many creatures wander *each* display (1–50). Every
+  screen runs its own independent session, so the overall total is
+  `bugs × number of displays`.
 - **空腹スピード / hunger speed** — `0` freezes appetite (the bug just
   wanders), `35` is the original pace, and `100` makes every meal immediate:
   as soon as a bite ends it is hungry again, so it eats → poops → eats again.
@@ -117,7 +120,8 @@ speed ripple (CV) and sideways wobble — across 60–260 px/s, so the gait can 
 tuned without watching it by eye.
 
 ```
-electron/main.ts       transparent, click-through, all-Spaces window + tray
+electron/main.ts       transparent, click-through, all-Spaces overlays (one per
+                       display) + tray
 electron/preload.ts    cursor / mute / reset / settings bridge
 src/main.ts            canvas bootstrap and pointer plumbing
 src/settings.ts        the settings window form

@@ -49,27 +49,41 @@ function staticNoise(seed: number) {
   return value - Math.floor(value);
 }
 
-function traceWobblyCircle(
+// Seeds identify body parts, independent of the number of bugs. Cache the
+// unit outlines so animation only changes their position and scale.
+const outlines = new Map<number, { irregularity: number; path: Path2D }>();
+
+function drawWobblyCircle(
   context: CanvasRenderingContext2D,
   centre: Vec2,
   radius: number,
   seed: number,
   irregularity = 0.045
 ) {
-  const steps = 20;
-  context.beginPath();
-  for (let index = 0; index <= steps; index += 1) {
-    const sample = index % steps;
-    const angle = (sample / steps) * Math.PI * 2;
-    const wobble = 1 + (staticNoise(seed * 31 + sample) - 0.5) * irregularity;
-    const point = {
-      x: centre.x + Math.cos(angle) * radius * wobble,
-      y: centre.y + Math.sin(angle) * radius * wobble,
-    };
-    if (index === 0) context.moveTo(point.x, point.y);
-    else context.lineTo(point.x, point.y);
+  if (radius <= 0) return;
+  let outline = outlines.get(seed);
+  if (!outline || outline.irregularity !== irregularity) {
+    const path = new Path2D();
+    const steps = 20;
+    for (let sample = 0; sample < steps; sample++) {
+      const angle = (sample / steps) * Math.PI * 2;
+      const wobble = 1 + (staticNoise(seed * 31 + sample) - 0.5) * irregularity;
+      const x = Math.cos(angle) * wobble;
+      const y = Math.sin(angle) * wobble;
+      if (sample === 0) path.moveTo(x, y);
+      else path.lineTo(x, y);
+    }
+    path.closePath();
+    outline = { path, irregularity };
+    outlines.set(seed, outline);
   }
-  context.closePath();
+  context.save();
+  context.translate(centre.x, centre.y);
+  context.scale(radius, radius);
+  context.lineWidth /= radius;
+  context.fill(outline.path);
+  context.stroke(outline.path);
+  context.restore();
 }
 
 function hardenCreaturePixels(
@@ -239,15 +253,16 @@ export class BugRenderer {
   private readonly faceImage = new Image();
   private readonly droppingImage = new Image();
   private pixelRatio = 1;
+  private previousSprite: CreatureBounds | null = null;
 
   constructor(private readonly canvas: HTMLCanvasElement) {
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Canvas 2D is unavailable");
     this.context = context;
-    const creatureContext = this.creatureSurface.getContext("2d");
+    const creatureContext = this.creatureSurface.getContext("2d", { willReadFrequently: true });
     if (!creatureContext) throw new Error("Creature canvas is unavailable");
     this.creatureContext = creatureContext;
-    const messageContext = this.messageSurface.getContext("2d");
+    const messageContext = this.messageSurface.getContext("2d", { willReadFrequently: true });
     if (!messageContext) throw new Error("Message canvas is unavailable");
     this.messageContext = messageContext;
     this.faceImage.decoding = "async";
@@ -261,7 +276,15 @@ export class BugRenderer {
     const context = this.context;
     const { snapshot } = state;
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
-    context.clearRect(0, 0, this.canvas.width / this.pixelRatio, this.canvas.height / this.pixelRatio);
+    // Clear only the previous sprite when it was the sole draw on screen.
+    // Effects, multiple bugs and resize transitions use a full clear.
+    const previous = this.previousSprite;
+    this.previousSprite = null;
+    if (previous) {
+      context.clearRect(previous.x - 2, previous.y - 2, previous.width + 4, previous.height + 4);
+    } else {
+      context.clearRect(0, 0, this.canvas.width / this.pixelRatio, this.canvas.height / this.pixelRatio);
+    }
     context.save();
     context.translate(
       snapshot.canvasOffsetX - snapshot.scrollX,
@@ -281,7 +304,12 @@ export class BugRenderer {
 
     context.restore();
     for (const creature of state.creatures) {
-      this.drawPixelatedCreature(state, creature);
+      const sprite = this.drawPixelatedCreature(state, creature);
+      if (state.creatures.length === 1 && !creature.faceBubble &&
+          !state.droppings.length && !state.pulses.length &&
+          !SHOW_FOOD_ROUTE && !SHOW_LOCOMOTION_GUIDE && !DEBUG_SHOW_LANDING_TARGETS) {
+        this.previousSprite = sprite;
+      }
     }
     for (const creature of state.creatures) {
       if (!creature.faceBubble) continue;
@@ -306,6 +334,7 @@ export class BugRenderer {
       this.canvas.width = width;
       this.canvas.height = height;
     }
+    if (ratio !== this.pixelRatio) this.previousSprite = null;
     this.pixelRatio = ratio;
   }
 
@@ -571,7 +600,9 @@ export class BugRenderer {
     );
     // A normally fixed local raster keeps the jagged pixel pattern attached to
     // the animal. It grows only for a genuinely exceptional limb pose.
-    const halfExtent = Math.max(224, Math.ceil(maximumOffset + 34));
+    // Grow in even steps to maintain the two-pixel grid and avoid reallocating
+    // the canvas for small pose changes. Leave room for the face and pulse.
+    const halfExtent = Math.max(128, Math.ceil((maximumOffset + 64) / 32) * 32);
     return {
       x: centre.x - halfExtent,
       y: centre.y - halfExtent,
@@ -625,18 +656,15 @@ export class BugRenderer {
     context.save();
     context.setTransform(this.pixelRatio, 0, 0, this.pixelRatio, 0, 0);
     context.imageSmoothingEnabled = false;
-    context.drawImage(
-      this.creatureSurface,
-      0,
-      0,
-      bitmapWidth,
-      bitmapHeight,
-      bounds.x + snapshot.canvasOffsetX - snapshot.scrollX,
-      bounds.y + snapshot.canvasOffsetY - snapshot.scrollY,
-      bitmapWidth / CREATURE_PIXEL_SCALE,
-      bitmapHeight / CREATURE_PIXEL_SCALE
-    );
+    const sprite = {
+      x: bounds.x + snapshot.canvasOffsetX - snapshot.scrollX,
+      y: bounds.y + snapshot.canvasOffsetY - snapshot.scrollY,
+      width: bitmapWidth / CREATURE_PIXEL_SCALE,
+      height: bitmapHeight / CREATURE_PIXEL_SCALE,
+    };
+    context.drawImage(this.creatureSurface, sprite.x, sprite.y, sprite.width, sprite.height);
     context.restore();
+    return sprite;
   }
 
   private rhythmMotion(
@@ -846,15 +874,13 @@ export class BugRenderer {
         context.fillStyle = "#ffffff";
         context.strokeStyle = "#000000";
         context.lineWidth = 2.2 * CREATURE_SIZE_SCALE * growth;
-        traceWobblyCircle(
+        drawWobblyCircle(
           context,
           points[index],
           radius,
           300 + legIndex * 19 + index * 5,
           0.04
         );
-        context.fill();
-        context.stroke();
       }
 
       const handRadius =
@@ -862,15 +888,13 @@ export class BugRenderer {
       context.fillStyle = "#ffffff";
       context.strokeStyle = "#000000";
       context.lineWidth = 2.7 * CREATURE_SIZE_SCALE * growth;
-      traceWobblyCircle(
+      drawWobblyCircle(
         context,
         points[3],
         handRadius,
         700 + legIndex * 29,
         0.045
       );
-      context.fill();
-      context.stroke();
     }
     context.restore();
   }
@@ -899,15 +923,13 @@ export class BugRenderer {
       context.fillStyle = "#ffffff";
       context.strokeStyle = "#000000";
       context.lineWidth = 2.2 * CREATURE_SIZE_SCALE * growth;
-      traceWobblyCircle(
+      drawWobblyCircle(
         context,
         points[0],
         rootRadius,
         300 + legIndex * 19,
         0.04
       );
-      context.fill();
-      context.stroke();
     }
     context.restore();
   }
@@ -948,15 +970,13 @@ export class BugRenderer {
       context.fillStyle = "#ffffff";
       context.strokeStyle = "#000000";
       context.lineWidth = 2.8 * CREATURE_SIZE_SCALE;
-      traceWobblyCircle(
+      drawWobblyCircle(
         context,
         { x: 0, y: 0 },
         radius,
         1500 + index * 31,
         0.045
       );
-      context.fill();
-      context.stroke();
       context.restore();
     }
     context.restore();

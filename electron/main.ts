@@ -7,6 +7,7 @@ import {
   nativeImage,
   screen,
 } from "electron";
+import { cursorChange, type Cursor } from "./cursor";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -20,7 +21,20 @@ app.commandLine.appendSwitch("disable-backgrounding-occluded-windows");
 
 if (app.dock) app.dock.hide();
 
-let overlay: BrowserWindow | null = null;
+/**
+ * One overlay window per display, each running its own independent bug world.
+ *
+ * A single window spanning every display cannot be composited correctly on
+ * macOS: with displays at different scales (Retina + non-Retina) the window has
+ * one backing scale factor, so only one screen ends up showing the pet and the
+ * buffer is the wrong size. Giving each display its own window means each
+ * screen gets its own correctly-sized session, keyed by Electron display id.
+ */
+const overlays = new Map<number, BrowserWindow>();
+/** Last target bounds applied per display, so we only resize on real changes. */
+const appliedTargets = new Map<number, string>();
+/** Sentinel id for the single development window. */
+const DEV_WINDOW_ID = -1;
 let tray: Tray | null = null;
 let cursorTimer: NodeJS.Timeout | null = null;
 let settingsWindow: BrowserWindow | null = null;
@@ -96,11 +110,15 @@ function saveSettings(): void {
 }
 
 function broadcastSettings(): void {
-  overlay?.webContents.send("settings", settings);
+  for (const window of overlayWindows()) {
+    window.webContents.send("settings", settings);
+  }
 }
 
 function broadcastMute(): void {
-  overlay?.webContents.send("mute", settings.muted);
+  for (const window of overlayWindows()) {
+    window.webContents.send("mute", settings.muted);
+  }
 }
 
 /**
@@ -117,8 +135,8 @@ let pendingOutputs: ((devices: AudioOutput[]) => void) | null = null;
 let pendingOutputsTimer: NodeJS.Timeout | null = null;
 
 function requestAudioOutputs(): Promise<AudioOutput[]> {
-  if (!overlay || overlay.isDestroyed()) return Promise.resolve([]);
-  const window = overlay;
+  const window = representativeOverlay();
+  if (!window) return Promise.resolve([]);
   return new Promise((resolve) => {
     // A newer request supersedes an older one.
     if (pendingOutputs) pendingOutputs([]);
@@ -170,45 +188,62 @@ function openSettings(): void {
   });
 }
 
-function displayUnion(): Electron.Rectangle {
-  const displays = screen.getAllDisplays();
-  let left = Infinity;
-  let top = Infinity;
-  let right = -Infinity;
-  let bottom = -Infinity;
-  for (const display of displays) {
-    left = Math.min(left, display.bounds.x);
-    top = Math.min(top, display.bounds.y);
-    right = Math.max(right, display.bounds.x + display.bounds.width);
-    bottom = Math.max(bottom, display.bounds.y + display.bounds.height);
-  }
-  if (!Number.isFinite(left)) return { x: 0, y: 0, width: 1280, height: 720 };
-  return { x: left, y: top, width: right - left, height: bottom - top };
-}
-
 /**
  * Reel mode is a narrow vertical strip on the left quarter of the primary
  * display, at full height, for capturing phone-shaped video.
  */
-function overlayBounds(): Electron.Rectangle {
-  if (DEV) return { x: 140, y: 140, width: 960, height: 640 };
-  if (settings.reelMode) {
-    const display = screen.getPrimaryDisplay();
-    return {
-      x: display.bounds.x,
-      y: display.bounds.y,
-      width: Math.max(200, Math.round(display.bounds.width / 4)),
-      height: display.bounds.height,
-    };
-  }
-  return displayUnion();
+function reelBounds(display: Electron.Display): Electron.Rectangle {
+  return {
+    x: display.bounds.x,
+    y: display.bounds.y,
+    width: Math.max(200, Math.round(display.bounds.width / 4)),
+    height: display.bounds.height,
+  };
 }
 
-function createOverlay(): void {
-  if (overlay && !overlay.isDestroyed()) return;
-  const bounds = overlayBounds();
+/**
+ * The overlays we want right now: one per display, each covering its display
+ * exactly. Reel mode narrows the primary display to a strip and drops the
+ * other displays, since it is a single-screen capture mode.
+ */
+function overlayTargets(): Map<number, Electron.Rectangle> {
+  if (DEV) {
+    return new Map([
+      [DEV_WINDOW_ID, { x: 140, y: 140, width: 960, height: 640 }],
+    ]);
+  }
+  const targets = new Map<number, Electron.Rectangle>();
+  if (settings.reelMode) {
+    const primary = screen.getPrimaryDisplay();
+    targets.set(primary.id, reelBounds(primary));
+    return targets;
+  }
+  for (const display of screen.getAllDisplays()) {
+    targets.set(display.id, { ...display.bounds });
+  }
+  return targets;
+}
 
-  overlay = new BrowserWindow({
+function overlayWindows(): BrowserWindow[] {
+  const windows: BrowserWindow[] = [];
+  for (const window of overlays.values()) {
+    if (!window.isDestroyed()) windows.push(window);
+  }
+  return windows;
+}
+
+/**
+ * One window to own the audio-device round trip, because device ids are salted
+ * per origin and the settings window cannot enumerate them itself.
+ */
+function representativeOverlay(): BrowserWindow | null {
+  const primary = overlays.get(screen.getPrimaryDisplay().id);
+  if (primary && !primary.isDestroyed()) return primary;
+  return overlayWindows()[0] ?? null;
+}
+
+function createOverlay(id: number, bounds: Electron.Rectangle): void {
+  const window = new BrowserWindow({
     ...bounds,
     frame: false,
     transparent: !DEV,
@@ -222,7 +257,6 @@ function createOverlay(): void {
     focusable: DEV,
     skipTaskbar: true,
     show: false,
-    enableLargerThanScreen: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       backgroundThrottling: false,
@@ -231,46 +265,82 @@ function createOverlay(): void {
 
   if (!DEV) {
     // Click-through, above everything, on every macOS Space.
-    overlay.setIgnoreMouseEvents(true);
-    overlay.setAlwaysOnTop(true, "screen-saver");
-    overlay.setVisibleOnAllWorkspaces(true, {
+    window.setIgnoreMouseEvents(true);
+    window.setAlwaysOnTop(true, "screen-saver");
+    window.setVisibleOnAllWorkspaces(true, {
       visibleOnFullScreen: true,
       skipTransformProcessType: true,
     });
   }
 
-  overlay.loadFile(path.join(projectRoot, "index.html"));
-  overlay.webContents.on("did-finish-load", () => {
-    broadcastSettings();
-    broadcastMute();
+  overlays.set(id, window);
+
+  window.loadFile(path.join(projectRoot, "index.html"));
+  // Each window is its own bug session, so it needs the current settings.
+  window.webContents.on("did-finish-load", () => {
+    lastCursor.delete(window);
+    window.webContents.send("settings", settings);
+    window.webContents.send("mute", settings.muted);
   });
-  overlay.once("ready-to-show", () => {
-    if (!overlay || overlay.isDestroyed()) return;
-    if (DEV) overlay.show();
-    else overlay.showInactive();
+  window.once("ready-to-show", () => {
+    if (window.isDestroyed()) return;
+    if (DEV) window.show();
+    else window.showInactive();
   });
-  overlay.on("closed", () => {
-    overlay = null;
+  window.on("closed", () => {
+    if (overlays.get(id) === window) overlays.delete(id);
   });
 }
 
-function applyDisplayBounds(): void {
-  if (DEV || !overlay || overlay.isDestroyed()) return;
-  overlay.setBounds(overlayBounds());
+function targetKey(bounds: Electron.Rectangle): string {
+  return `${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
 }
+
+/**
+ * Reconcile the overlays with the current displays: create windows for new
+ * displays, drop windows for removed ones, and resize the rest. Called at
+ * startup, when reel mode changes, and whenever the display layout changes.
+ */
+function syncOverlays(): void {
+  const targets = overlayTargets();
+
+  for (const [id, window] of [...overlays]) {
+    if (targets.has(id) && !window.isDestroyed()) continue;
+    if (!window.isDestroyed()) window.destroy();
+    overlays.delete(id);
+    appliedTargets.delete(id);
+  }
+
+  for (const [id, bounds] of targets) {
+    const window = overlays.get(id);
+    const key = targetKey(bounds);
+    if (window && !window.isDestroyed()) {
+      // The dev window is user-resizable; leave it alone. Elsewhere, only
+      // resize when the display's geometry actually changed, so a window that
+      // the OS clamps to the work area cannot bounce events back at us.
+      if (DEV || appliedTargets.get(id) === key) continue;
+      window.setBounds(bounds);
+      appliedTargets.set(id, key);
+    } else {
+      createOverlay(id, bounds);
+      appliedTargets.set(id, key);
+    }
+  }
+}
+
+const lastCursor = new WeakMap<BrowserWindow, Cursor>();
 
 function startCursorStream(): void {
   if (cursorTimer) clearInterval(cursorTimer);
   cursorTimer = setInterval(() => {
-    const window = overlay;
-    if (!window || window.isDestroyed()) return;
     const point = screen.getCursorScreenPoint();
-    const bounds = window.getBounds();
-    window.webContents.send("cursor", {
-      x: point.x - bounds.x,
-      y: point.y - bounds.y,
-      active: true,
-    });
+    for (const window of overlays.values()) {
+      if (window.isDestroyed()) continue;
+      const change = cursorChange(point, window.getBounds(), lastCursor.get(window));
+      if (!change) continue;
+      lastCursor.set(window, change);
+      window.webContents.send("cursor", change);
+    }
   }, 16);
 }
 
@@ -318,20 +388,20 @@ app.whenReady().then(() => {
     const previous = settings;
     settings = clampSettings({ ...settings, ...partial });
     saveSettings();
-    if (settings.reelMode !== previous.reelMode) applyDisplayBounds();
+    if (settings.reelMode !== previous.reelMode) syncOverlays();
     if (settings.muted !== previous.muted) broadcastMute();
     broadcastSettings();
   });
 
-  createOverlay();
+  syncOverlays();
   startCursorStream();
   createTray();
 
-  screen.on("display-added", applyDisplayBounds);
-  screen.on("display-removed", applyDisplayBounds);
-  screen.on("display-metrics-changed", applyDisplayBounds);
+  screen.on("display-added", syncOverlays);
+  screen.on("display-removed", syncOverlays);
+  screen.on("display-metrics-changed", syncOverlays);
 
-  app.on("activate", () => createOverlay());
+  app.on("activate", () => syncOverlays());
 });
 
 // A pet lives in the tray, so closing the overlay must not quit the app.

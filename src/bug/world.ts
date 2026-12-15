@@ -286,6 +286,14 @@ export class BugWorld {
       speed: Math.min(1_200, Math.hypot(velocity.x, velocity.y)),
       active: true,
     };
+    this.checkPointerContact(timestamp);
+    this.updateDroppingTouch();
+    this.lastPointerAt = timestamp;
+  }
+
+  private checkPointerContact(timestamp: number) {
+    if (!this.pointer.active) return;
+    const worldPosition = this.pointer.position;
     let chewingChanged = false;
     for (const agent of this.agents) {
       if (
@@ -311,8 +319,6 @@ export class BugWorld {
       }
     }
     if (chewingChanged) this.syncChewingDecorations();
-    this.updateDroppingTouch();
-    this.lastPointerAt = timestamp;
   }
 
   pointerLeave() {
@@ -436,6 +442,8 @@ export class BugWorld {
       height: Math.max(180, this.snapshot.viewportHeight),
     };
     const growth = Math.min(1, this.simulationAge / 0.65);
+    // Bugs can walk into a stationary pointer between input events.
+    this.checkPointerContact(now);
     const foodOwners = new Map<string, CreatureAgent>();
 
     // Preserve existing claims first. If two creatures somehow retained the
@@ -454,16 +462,14 @@ export class BugWorld {
     }
 
     for (const [index, agent] of this.agents.entries()) {
-      const unclaimedFoods = this.snapshot.edibles.filter((food) => {
-        const owner = foodOwners.get(food.id);
-        return !owner || owner === agent;
-      });
-      // The last place eaten is excluded, so the same place is never
-      // eaten consecutively.
-      const availableFoods = unclaimedFoods.filter(
-        (food) =>
-          this.lastBiteFrom === null || food.from !== this.lastBiteFrom
-      );
+      // A lone bug can use the habitat list directly until it takes a bite.
+      const foods = this.snapshot.edibles;
+      const availableFoods = this.agents.length === 1 && this.lastBiteFrom === null
+        ? foods
+        : foods.filter((food) => {
+            const owner = foodOwners.get(food.id);
+            return (!owner || owner === agent) && food.from !== this.lastBiteFrom;
+          });
       const decision = agent.brain.update({
         now,
         deltaSeconds,
